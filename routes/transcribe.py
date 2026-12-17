@@ -12,6 +12,8 @@ import asyncio
 import json
 import logging
 import os
+import sys
+from array import array
 
 import websockets
 from fastapi import APIRouter, Form, HTTPException, UploadFile
@@ -79,6 +81,64 @@ def _wav_duration_seconds(file_bytes: bytes) -> float | None:
             return data_len / byte_rate
         pos += 8 + chunk_size + (chunk_size & 1)
     return None
+
+
+class UnsupportedAudioError(ValueError):
+    """The upload is not a WAV this server can turn into raw PCM."""
+
+
+def wav_to_pcm16_mono(file_bytes: bytes) -> tuple[bytes, int]:
+    """Raw 16-bit little-endian mono samples and the sample rate of a WAV.
+
+    Speechmatics' real-time API only accepts raw audio now
+    ("file audio is not allowed"), so the WAV header must be removed and
+    the format told to Speechmatics instead.
+    """
+    if len(file_bytes) < 44 or file_bytes[:4] != b"RIFF" or file_bytes[8:12] != b"WAVE":
+        raise UnsupportedAudioError("Only WAV recordings are supported.")
+    pos = 12
+    fmt = None
+    while pos + 8 <= len(file_bytes):
+        chunk_id = file_bytes[pos:pos + 4]
+        chunk_size = int.from_bytes(file_bytes[pos + 4:pos + 8], "little")
+        body = pos + 8
+        if chunk_id == b"fmt " and body + 16 <= len(file_bytes):
+            tag = int.from_bytes(file_bytes[body:body + 2], "little")
+            channels = int.from_bytes(file_bytes[body + 2:body + 4], "little")
+            rate = int.from_bytes(file_bytes[body + 4:body + 8], "little")
+            bits = int.from_bytes(file_bytes[body + 14:body + 16], "little")
+            if tag == 0xFFFE and chunk_size >= 40:  # WAVE_FORMAT_EXTENSIBLE
+                tag = int.from_bytes(file_bytes[body + 24:body + 26], "little")
+            fmt = (tag, channels, rate, bits)
+        elif chunk_id == b"data":
+            if fmt is None:
+                break
+            # Some recorders write a 0/oversized data size; use what is there.
+            size = min(chunk_size, len(file_bytes) - body) or len(file_bytes) - body
+            data = file_bytes[body:body + size]
+            tag, channels, rate, bits = fmt
+            if tag == 1 and bits == 16:
+                samples = array("h")
+            elif tag == 3 and bits == 32:
+                samples = array("f")
+            else:
+                raise UnsupportedAudioError("Only 16-bit PCM or 32-bit float WAV is supported.")
+            data = data[:len(data) - len(data) % (samples.itemsize * max(channels, 1))]
+            samples.frombytes(data)
+            if sys.byteorder == "big":
+                samples.byteswap()
+            if samples.typecode == "f":
+                samples = array("h", (int(max(-1.0, min(1.0, v)) * 32767) for v in samples))
+            if channels > 1:
+                samples = array("h", (
+                    sum(samples[i:i + channels]) // channels
+                    for i in range(0, len(samples), channels)
+                ))
+            if sys.byteorder == "big":
+                samples.byteswap()
+            return samples.tobytes(), rate
+        pos = body + chunk_size + (chunk_size & 1)
+    raise UnsupportedAudioError("The WAV recording has no audio data.")
 
 
 def session_timeout_for(file_bytes: bytes) -> float:
@@ -149,6 +209,7 @@ async def transcribe_realtime(
     words: list[dict] = []
     sent_chunks = 0
     offset = 0
+    pcm, sample_rate = wav_to_pcm16_mono(file_bytes)
 
     transcription_config = {
         "language": language or "ur",
@@ -171,19 +232,23 @@ async def transcribe_realtime(
 
             async def send_next_chunk():
                 nonlocal offset, sent_chunks
-                if offset >= len(file_bytes):
+                if offset >= len(pcm):
                     # Every AddAudio has been sent and acked - tell the
                     # server we're done.
                     await ws.send(json.dumps({"message": "EndOfStream", "last_seq_no": sent_chunks}))
                     return
-                chunk = file_bytes[offset:offset + CHUNK_SIZE]
+                chunk = pcm[offset:offset + CHUNK_SIZE]
                 offset += len(chunk)
                 sent_chunks += 1
                 await ws.send(chunk)
 
             await ws.send(json.dumps({
                 "message": "StartRecognition",
-                "audio_format": {"type": "file"},
+                "audio_format": {
+                    "type": "raw",
+                    "encoding": "pcm_s16le",
+                    "sample_rate": sample_rate,
+                },
                 "transcription_config": transcription_config,
             }))
 
@@ -267,6 +332,8 @@ async def transcribe(
         result = await transcribe_with_retry(file_bytes, language, vocab_words)
         # "text" is unchanged for older app versions; "words" is new.
         return {"text": result["text"], "words": result["words"]}
+    except UnsupportedAudioError as exc:
+        return JSONResponse(status_code=415, content={"error": str(exc)})
     except Exception as exc:
         logger.error(f"Transcription error: {exc}")
         return JSONResponse(status_code=500, content={"error": str(exc)})
