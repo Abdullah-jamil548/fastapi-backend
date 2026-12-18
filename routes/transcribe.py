@@ -16,8 +16,10 @@ import sys
 from array import array
 
 import websockets
-from fastapi import APIRouter, Form, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Form, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
+
+from routes.recording_store import save_recording
 
 logger = logging.getLogger("speechmatics-backend")
 
@@ -310,6 +312,7 @@ async def transcribe_realtime(
 
 @router.post("/api/transcribe")
 async def transcribe(
+    background: BackgroundTasks,
     audio: UploadFile | None = None,
     language: str = Form(default=None),
     vocab: str = Form(default=None),
@@ -325,15 +328,27 @@ async def transcribe(
     logger.info(f"[transcribe] received file: {audio.filename}, size: {len(file_bytes)} bytes")
     logger.info(f"[transcribe] streaming to Speechmatics real-time ({RT_URL})")
 
+    vocab_words = parse_vocab(vocab)
+
+    # A copy of the recording is kept after the reply is sent (only when
+    # storage is configured; see recording_store.py), so it never slows
+    # down the child's result.
+    def keep(result: dict | None = None, error: str | None = None) -> None:
+        background.add_task(
+            save_recording, file_bytes,
+            language=language, vocab=vocab_words, result=result, error=error,
+        )
+
     try:
-        vocab_words = parse_vocab(vocab)
         if vocab_words:
             logger.info(f"[transcribe] additional vocab: {len(vocab_words)} words")
         result = await transcribe_with_retry(file_bytes, language, vocab_words)
+        keep(result)
         # "text" is unchanged for older app versions; "words" is new.
         return {"text": result["text"], "words": result["words"]}
     except UnsupportedAudioError as exc:
         return JSONResponse(status_code=415, content={"error": str(exc)})
     except Exception as exc:
         logger.error(f"Transcription error: {exc}")
-        return JSONResponse(status_code=500, content={"error": str(exc)})
+        keep(error=str(exc))
+        return JSONResponse(status_code=500, content={"error": str(exc)}, background=background)
